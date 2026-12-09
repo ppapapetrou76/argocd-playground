@@ -100,8 +100,11 @@ jobs:
           echo "$RESP" | sed 's/"token":"[^"]*"/"token":"<hidden>"/' | head -c 400
           ADMIN=$(echo "$RESP" | head -n1 | jq -r .token)
           echo "::add-mask::$ADMIN"
-          TOKEN=$(curl -sk -X POST https://localhost:8443/api/v1/account/pr-cost/token \
-            -H "Authorization: Bearer $ADMIN" -d '{"name":"ci","expiresIn":3600}' | jq -r .token)
+          TRESP=$(curl -sk -w '\nHTTP %{http_code}' -X POST https://localhost:8443/api/v1/account/pr-cost/token \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $ADMIN" -d '{"name":"ci","expiresIn":3600}')
+          echo "$TRESP" | sed 's/"token":"[^"]*"/"token":"<hidden>"/' | head -c 400
+          TOKEN=$(echo "$TRESP" | head -n1 | jq -r .token)
           test -n "$TOKEN" && test "$TOKEN" != null
           echo "::add-mask::$TOKEN"
           echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
