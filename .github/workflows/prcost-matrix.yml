@@ -94,8 +94,11 @@ jobs:
           for i in $(seq 1 30); do curl -sk https://localhost:8443/api/version && break; sleep 2; done
           PW=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
           echo "::add-mask::$PW"
-          ADMIN=$(curl -sk -X POST https://localhost:8443/api/v1/session \
-            -d "{\"username\":\"admin\",\"password\":\"$PW\"}" | jq -r .token)
+          RESP=$(curl -sk -w '\nHTTP %{http_code}' -X POST https://localhost:8443/api/v1/session \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$PW\"}")
+          echo "$RESP" | sed 's/"token":"[^"]*"/"token":"<hidden>"/' | head -c 400
+          ADMIN=$(echo "$RESP" | head -n1 | jq -r .token)
           echo "::add-mask::$ADMIN"
           TOKEN=$(curl -sk -X POST https://localhost:8443/api/v1/account/pr-cost/token \
             -H "Authorization: Bearer $ADMIN" -d '{"name":"ci","expiresIn":3600}' | jq -r .token)
