@@ -1,0 +1,145 @@
+name: pr-cost-matrix  # test-pr-cost template; matrix.sh fills in the Action ref
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+concurrency:
+  group: prcost-matrix-${{ github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        argocd: [v3.4.16, v3.5.10, v3.6.4]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cluster
+        run: |
+          kind create cluster --wait 120s
+          kubectl create namespace argocd
+
+      - name: Install Argo CD ${{ matrix.argocd }}
+        run: |
+          kubectl apply -n argocd --server-side --force-conflicts \
+            -f https://raw.githubusercontent.com/argoproj/argo-cd/${{ matrix.argocd }}/manifests/install.yaml
+          kubectl -n argocd rollout status deploy/argocd-server --timeout=300s
+          kubectl -n argocd rollout status deploy/argocd-repo-server --timeout=300s
+          kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=300s
+
+      - name: Stub backend
+        run: |
+          kubectl create configmap stub --from-file=ci/stub.py --from-file=ci/change-cost.json
+          kubectl apply -f - <<'YAML'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata: {name: stub}
+          spec:
+            replicas: 1
+            selector: {matchLabels: {app: stub}}
+            template:
+              metadata: {labels: {app: stub}}
+              spec:
+                containers:
+                - name: stub
+                  image: python:3.12-alpine
+                  command: [python, /stub/stub.py]
+                  volumeMounts: [{name: s, mountPath: /stub}]
+                volumes: [{name: s, configMap: {name: stub}}]
+          ---
+          apiVersion: v1
+          kind: Service
+          metadata: {name: stub}
+          spec:
+            selector: {app: stub}
+            ports: [{port: 8080}]
+          YAML
+          kubectl rollout status deploy/stub --timeout=180s
+
+      - name: Configure Argo CD
+        run: |
+          kubectl -n argocd patch cm argocd-cmd-params-cm --type merge \
+            -p '{"data":{"server.enable.proxy.extension":"true"}}'
+          kubectl -n argocd patch cm argocd-cm --type merge -p '{"data":{
+            "accounts.pr-cost":"apiKey",
+            "extension.config.cost-intel":"services:\n- url: http://stub.default.svc:8080\n"}}'
+          kubectl -n argocd patch cm argocd-rbac-cm --type merge -p '{"data":{
+            "policy.csv":"p, pr-cost, applications, get, default/*, allow\np, pr-cost, extensions, invoke, cost-intel, allow\n"}}'
+          kubectl -n argocd rollout restart deploy/argocd-server
+          kubectl -n argocd rollout status deploy/argocd-server --timeout=300s
+          kubectl apply -f - <<'YAML'
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata: {name: redis, namespace: argocd}
+          spec:
+            project: default
+            source:
+              repoURL: https://github.com/ppapapetrou76/argocd-playground.git
+              path: ./redis
+              targetRevision: HEAD
+            destination: {namespace: argocd, server: "https://kubernetes.default.svc"}
+          YAML
+
+      - name: Expose Argo CD and make a token
+        id: tok
+        run: |
+          kubectl -n argocd port-forward --address 0.0.0.0 svc/argocd-server 8443:443 >/tmp/pf.log 2>&1 &
+          for i in $(seq 1 30); do curl -sk https://localhost:8443/api/version && break; sleep 2; done
+          PW=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+          echo "::add-mask::$PW"
+          RESP=$(curl -sk -w '\nHTTP %{http_code}' -X POST https://localhost:8443/api/v1/session \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"admin\",\"password\":\"$PW\"}")
+          echo "$RESP" | sed 's/"token":"[^"]*"/"token":"<hidden>"/' | head -c 400
+          ADMIN=$(echo "$RESP" | head -n1 | jq -r .token)
+          echo "::add-mask::$ADMIN"
+          TRESP=$(curl -sk -w '\nHTTP %{http_code}' -X POST https://localhost:8443/api/v1/account/pr-cost/token \
+            -H 'Content-Type: application/json' \
+            -H "Authorization: Bearer $ADMIN" -d '{"name":"ci","expiresIn":3600}')
+          echo "$TRESP" | sed 's/"token":"[^"]*"/"token":"<hidden>"/' | head -c 400
+          TOKEN=$(echo "$TRESP" | head -n1 | jq -r .token)
+          test -n "$TOKEN" && test "$TOKEN" != null
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          echo "HOST_IP=$(hostname -I | awk '{print $1}')" >> "$GITHUB_ENV"
+
+      - name: Probe - a container reaches Argo CD on the host IP
+        run: |
+          docker run --rm curlimages/curl -sk "https://$HOST_IP:8443/api/version"
+
+      - name: Run the Action
+        id: fix
+        uses: OctopusDeploy/cost-intelligence-argocd@fix/pr-cost-extension-auth
+        with:
+          argocd-url: https://${{ env.HOST_IP }}:8443
+          argocd-token: ${{ steps.tok.outputs.token }}
+          insecure: 'true'
+          apps: |
+            argocd:redis: ["redis/**"]
+
+      - name: Check the fixed run
+        run: |
+          echo "status=${{ steps.fix.outputs.estimate-status }} change=${{ steps.fix.outputs.monthly-change }} apps=${{ steps.fix.outputs.apps-estimated }}"
+          test "${{ steps.fix.outputs.estimate-status }}" = complete
+          test "${{ steps.fix.outputs.monthly-change }}" = 2824.26
+          kubectl logs deploy/stub | tee /tmp/stub.log
+          test "$(grep -c 'change-cost' /tmp/stub.log)" = 1
+          grep -q '"app": "argocd:redis"' /tmp/stub.log
+          grep -q '"project": "default"' /tmp/stub.log
+          N=$(gh api "repos/${{ github.repository }}/issues/${{ github.event.number }}/comments" --paginate \
+            --jq '[.[] | select(.body | contains("cost-intelligence:pr-cost"))] | length')
+          echo "marker comments: $N"
+          test "$N" = 1
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl -n argocd logs deploy/argocd-server --tail=60 || true
+          kubectl logs deploy/stub --tail=40 || true
