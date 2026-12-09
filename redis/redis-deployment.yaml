@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: redis
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: redis
@@ -17,11 +17,11 @@ spec:
         image: redis:latest
         resources:
           requests:
-            cpu: "1m"
-            memory: "200Mi"
+            cpu: "500m"
+            memory: "1Gi"
           limits:
-            cpu: "3m"
-            memory: "800Mi"
+            cpu: "1"
+            memory: "2Gi"
         ports:
         - containerPort: 6379
 
