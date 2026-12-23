@@ -163,14 +163,22 @@ jobs:
           kubectl patch configmap argocd-cm -n argocd --type merge -p '{"data":{"accounts.pr-cost":"apiKey"}}'
           kubectl patch configmap argocd-rbac-cm -n argocd --type merge \
             -p '{"data":{"policy.cost-intel-pr-cost.csv":"p, pr-cost, applications, get, default/*, allow\np, pr-cost, extensions, invoke, cost-intel, allow\n"}}'
+          admin=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::add-mask::$admin"
+          if command -v htpasswd >/dev/null; then
+            hash=$(htpasswd -nbBC 10 "" "$admin" | tr -d ':\n' | sed 's/^\$2y/$2a/')
+          else
+            python3 -m pip install --quiet bcrypt
+            hash=$(ADMIN="$admin" python3 -c 'import bcrypt,os; print(bcrypt.hashpw(os.environ["ADMIN"].encode(), bcrypt.gensalt(10)).decode())')
+          fi
+          kubectl patch secret argocd-secret -n argocd --type merge \
+            -p "{\"stringData\":{\"admin.password\":\"$hash\",\"admin.passwordMtime\":\"$(date -u +%FT%TZ)\"}}"
           kubectl rollout restart deployment/argocd-server -n argocd
           kubectl rollout status deployment/argocd-server -n argocd --timeout=5m
           host_ip=$(hostname -I | awk '{print $1}')
           url="http://${host_ip}:30080"
-          admin=$(kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d)
-          echo "::add-mask::$admin"
           for i in $(seq 1 30); do
-            session=$(curl -sS -X POST "$url/api/v1/session" -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>curl.err | jq -r .token 2>/dev/null || true)
+            session=$(curl -sS -X POST "$url/api/v1/session" -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>curl.err | jq -r .token 2>/dev/null || true)
             [ -n "${session:-}" ] && [ "$session" != null ] || { echo "attempt $_: $(head -c 200 curl.err)"; }
             [ -n "${session:-}" ] && [ "$session" != null ] && break
             sleep 5
