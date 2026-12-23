@@ -178,7 +178,7 @@ jobs:
           host_ip=$(hostname -I | awk '{print $1}')
           url="http://${host_ip}:30080"
           for i in $(seq 1 30); do
-            session=$(curl -sS -X POST "$url/api/v1/session" -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>curl.err | jq -r .token 2>/dev/null || true)
+            session=$(curl -sS --connect-timeout 10 --max-time 30 -X POST "$url/api/v1/session" -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>curl.err | jq -r .token 2>/dev/null || true)
             [ -n "${session:-}" ] && [ "$session" != null ] || { echo "attempt $_: $(head -c 200 curl.err)"; }
             [ -n "${session:-}" ] && [ "$session" != null ] && break
             sleep 5
@@ -194,9 +194,14 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$session"
-          resp=$(curl -sS -X POST "$url/api/v1/account/pr-cost/token" -H "Authorization: Bearer $session" \
-            -H 'Content-Type: application/json' -d '{"expiresIn":3600}')
-          token=$(echo "$resp" | jq -r '.token // empty' 2>/dev/null || true)
+          token=""; resp=""
+          for _ in $(seq 1 12); do
+            resp=$(curl -sS --connect-timeout 10 --max-time 30 -X POST "$url/api/v1/account/pr-cost/token" -H "Authorization: Bearer $session" \
+              -H 'Content-Type: application/json' -d '{"expiresIn":3600}' 2>&1 || true)
+            token=$(echo "$resp" | jq -r '.token // empty' 2>/dev/null || true)
+            [ -n "$token" ] && break
+            echo "token attempt failed: $(echo "$resp" | head -c 200)"; sleep 5
+          done
           if [ -z "$token" ]; then echo "token response: $(echo "$resp" | head -c 400)"; exit 1; fi
           if [ -z "${token:-}" ] || [ "$token" = null ]; then echo "no token came back"; exit 1; fi
           echo "::add-mask::$token"
