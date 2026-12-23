@@ -19,7 +19,6 @@ concurrency:
 env:
   # The commit under test. The Action below is pinned to the same one.
   COST_INTEL_SHA: b7a0e8ea148dafa446a8dbbe1226daa5fd3e50df
-  ARGOCD_VERSION: v3.6.7
 
 jobs:
   skip-check:
@@ -42,6 +41,13 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        argocd: [v3.4.19, v3.5.13]
+    env:
+      ARGOCD_VERSION: ${{ matrix.argocd }}
     permissions:
       contents: read
       pull-requests: write
