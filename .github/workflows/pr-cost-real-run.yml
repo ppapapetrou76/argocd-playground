@@ -195,7 +195,7 @@ jobs:
           fi
           echo "::add-mask::$session"
           token=$(curl -fsS -X POST "$url/api/v1/account/pr-cost/token" -H "Authorization: Bearer $session" \
-            -d '{"expiresIn":"3600"}' | jq -r .token)
+            -H 'Content-Type: application/json' -d '{"expiresIn":"3600"}' | jq -r .token)
           if [ -z "${token:-}" ] || [ "$token" = null ]; then echo "no token came back"; exit 1; fi
           echo "::add-mask::$token"
           echo "token=$token" >> "$GITHUB_OUTPUT"
