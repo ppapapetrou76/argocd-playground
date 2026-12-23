@@ -1,0 +1,224 @@
+name: PR cost real run
+
+# Runs the PR cost Action from OctopusDeploy/cost-intelligence-argocd on a real pull request, against
+# a throwaway kind cluster that holds Argo CD, the service built from the same commit and the mock
+# OpenCost. The workflow file itself is the fixture: it only matters for a PR that changes redis/.
+
+on:
+  pull_request:
+    paths:
+      - "redis/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-cost-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  # The commit under test. The Action below is pinned to the same one.
+  COST_INTEL_SHA: b7a0e8ea148dafa446a8dbbe1226daa5fd3e50df
+  ARGOCD_VERSION: v3.6.7
+
+jobs:
+  skip-check:
+    # Nothing but the Action's own skip: it must not need a cluster, a token or an Argo CD.
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - id: cost
+        uses: OctopusDeploy/cost-intelligence-argocd@b7a0e8ea148dafa446a8dbbe1226daa5fd3e50df
+        with:
+          argocd-url: http://127.0.0.1:1
+          argocd-token: not-a-token
+          apps: |
+            argocd:redis: redis/**
+      - env:
+          STATUS: ${{ steps.cost.outputs.estimate-status }}
+        run: test "$STATUS" = skipped
+
+  estimate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Check out the service at the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: OctopusDeploy/cost-intelligence-argocd
+          ref: ${{ env.COST_INTEL_SHA }}
+          path: src
+          persist-credentials: false
+
+      - name: Build the service image and create the cluster
+        run: |
+          set -euo pipefail
+          docker build -t cost-intelligence-argocd:ci src
+          cat > kind.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              extraPortMappings:
+                - containerPort: 30080
+                  hostPort: 30080
+                  listenAddress: 0.0.0.0
+          EOF
+          kind create cluster --name pr-cost --config kind.yaml --wait 120s
+          kind load docker-image cost-intelligence-argocd:ci --name pr-cost
+
+      - name: Install Argo CD ${{ env.ARGOCD_VERSION }} and the mock OpenCost
+        run: |
+          set -euo pipefail
+          kubectl create namespace argocd
+          kubectl apply --server-side -n argocd \
+            -f "https://raw.githubusercontent.com/argoproj/argo-cd/${ARGOCD_VERSION}/manifests/install.yaml" >/dev/null
+          kubectl scale deployment argocd-dex-server argocd-applicationset-controller -n argocd --replicas=0
+          kubectl patch configmap argocd-cmd-params-cm -n argocd --type merge \
+            -p '{"data":{"server.insecure":"true"}}'
+          kubectl patch service argocd-server -n argocd --type merge \
+            -p '{"spec":{"type":"NodePort","ports":[{"name":"http","port":80,"protocol":"TCP","targetPort":8080,"nodePort":30080},{"name":"https","port":443,"protocol":"TCP","targetPort":8080}]}}'
+          kubectl apply -f src/deploy/mock-opencost.yaml >/dev/null
+          kubectl rollout status statefulset/argocd-application-controller -n argocd --timeout=5m
+          kubectl rollout status deployment/argocd-repo-server -n argocd --timeout=5m
+          kubectl rollout status deployment/opencost -n opencost --timeout=5m
+
+      - name: Deploy the application from the base branch
+        env:
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          kubectl apply -f - <<EOF
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: redis
+            namespace: argocd
+          spec:
+            project: default
+            source:
+              repoURL: https://github.com/${REPO}
+              targetRevision: ${BASE_REF}
+              path: redis
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: redis
+            syncPolicy:
+              automated: {}
+              syncOptions:
+                - CreateNamespace=true
+          EOF
+          for i in $(seq 1 60); do
+            health=$(kubectl get application redis -n argocd -o jsonpath='{.status.health.status}/{.status.sync.status}' 2>/dev/null || true)
+            echo "redis: ${health:-none}"
+            [ "$health" = "Healthy/Synced" ] && exit 0
+            sleep 10
+          done
+          kubectl get application redis -n argocd -o yaml | tail -40
+          exit 1
+
+      - name: Install the chart from the commit under test
+        run: |
+          set -euo pipefail
+          password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+          echo "::add-mask::$password"
+          helm install cost-intelligence-argocd src/helm \
+            --namespace cost-intelligence --create-namespace \
+            --set namespace.create=false \
+            --set postgres.auth.password="$password" \
+            --set costIntelligence.image.repository=cost-intelligence-argocd \
+            --set costIntelligence.image.tag=ci \
+            --set costIntelligence.image.pullPolicy=Never \
+            --set costIntelligence.replicaCount=1 \
+            --set costIntelligence.autoscaling.enabled=false \
+            --set ui.enabled=false \
+            --set features.deployUI=false \
+            --set openCost.baseURL=http://opencost.opencost:9003 \
+            --wait --timeout 10m
+          kubectl rollout restart deployment/argocd-server -n argocd
+          kubectl rollout status deployment/argocd-server -n argocd --timeout=5m
+
+      - name: Wait for the first cost record
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 20 * 60 ))
+          while :; do
+            count=$(kubectl exec postgres-0 -n cost-intelligence -- sh -c \
+              'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tA -c "SELECT count(*) FROM cost_actuals WHERE application_name = '"'"'redis'"'"';"' || echo 0)
+            echo "records for redis: $count ($(date -u +%T))"
+            [ "${count:-0}" -ge 1 ] && break
+            [ "$(date +%s)" -lt "$deadline" ] || { kubectl logs deployment/cost-intelligence-argocd -n cost-intelligence | tail -40; exit 1; }
+            sleep 15
+          done
+
+      - name: Create the pr-cost account and its token
+        id: token
+        run: |
+          set -euo pipefail
+          kubectl patch configmap argocd-cm -n argocd --type merge -p '{"data":{"accounts.pr-cost":"apiKey"}}'
+          kubectl patch configmap argocd-rbac-cm -n argocd --type merge \
+            -p '{"data":{"policy.cost-intel-pr-cost.csv":"p, pr-cost, applications, get, default/*, allow\np, pr-cost, extensions, invoke, cost-intel, allow\n"}}'
+          kubectl rollout restart deployment/argocd-server -n argocd
+          kubectl rollout status deployment/argocd-server -n argocd --timeout=5m
+          host_ip=$(hostname -I | awk '{print $1}')
+          url="http://${host_ip}:30080"
+          admin=$(kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d)
+          echo "::add-mask::$admin"
+          for i in $(seq 1 30); do
+            session=$(curl -fsS -X POST "$url/api/v1/session" -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>/dev/null | jq -r .token || true)
+            [ -n "${session:-}" ] && [ "$session" != null ] && break
+            sleep 5
+          done
+          if [ -z "${session:-}" ] || [ "$session" = null ]; then echo "login to Argo CD failed"; exit 1; fi
+          echo "::add-mask::$session"
+          token=$(curl -fsS -X POST "$url/api/v1/account/pr-cost/token" -H "Authorization: Bearer $session" \
+            -d '{"expiresIn":"3600"}' | jq -r .token)
+          if [ -z "${token:-}" ] || [ "$token" = null ]; then echo "no token came back"; exit 1; fi
+          echo "::add-mask::$token"
+          echo "token=$token" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Estimate the pull request
+        id: cost
+        timeout-minutes: 10
+        uses: OctopusDeploy/cost-intelligence-argocd@b7a0e8ea148dafa446a8dbbe1226daa5fd3e50df
+        with:
+          argocd-url: ${{ steps.token.outputs.url }}
+          argocd-token: ${{ steps.token.outputs.token }}
+          apps: |
+            argocd:redis: redis/**
+          fail-on: partial
+
+      - name: Check the outputs and the comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ steps.cost.outputs.estimate-status }}
+          CHANGE: ${{ steps.cost.outputs.monthly-change }}
+          APPS: ${{ steps.cost.outputs.apps-estimated }}
+          COMMENT_ID: ${{ steps.cost.outputs.comment-id }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          echo "estimate-status=$STATUS monthly-change=$CHANGE apps-estimated=$APPS comment-id=$COMMENT_ID"
+          if [ -z "$COMMENT_ID" ] || [ "$COMMENT_ID" = 0 ]; then echo "no comment was posted"; exit 1; fi
+          test "$STATUS" = complete
+          test "${APPS:-0}" -ge 1
+          awk -v c="$CHANGE" 'BEGIN { exit !(c + 0 > 0) }'
+          body=$(gh api "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" --jq .body)
+          printf '%s\n' "$body"
+          echo "$body" | grep -q 'cost-intelligence:pr-cost'
+          echo "$body" | grep -q 'redis'
+          kubectl exec postgres-0 -n cost-intelligence -- sh -c \
+            'PGPASSWORD="$POSTGRES_PASSWORD" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT application_name, measured_on, total_monthly_cost FROM cost_actuals WHERE application_name = '"'"'redis'"'"';"' || true
+
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get pods -A | tail -40 || true
+          kubectl logs deployment/cost-intelligence-argocd -n cost-intelligence --tail=60 || true
+          kubectl logs deployment/argocd-server -n argocd --tail=40 || true
