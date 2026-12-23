@@ -177,6 +177,9 @@ jobs:
           done
           if [ -z "${session:-}" ] || [ "$session" = null ]; then
             echo "login to Argo CD failed at $url"
+            curl -sS -i -X POST "$url/api/v1/session" -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"x\"}" | head -c 600; echo
+            kubectl get secret argocd-initial-admin-secret -n argocd -o name || true
+            kubectl get cm argocd-cm -n argocd -o jsonpath='{.data}' | head -c 400; echo
             hostname -I; docker ps --format '{{.Names}} {{.Ports}}'
             for t in 127.0.0.1 "$host_ip"; do echo "$t: $(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://$t:30080/api/version" 2>&1 | tail -c 200)"; done
             kubectl get svc argocd-server -n argocd; kubectl get pods -n argocd
