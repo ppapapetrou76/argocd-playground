@@ -170,11 +170,18 @@ jobs:
           admin=$(kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath='{.data.password}' | base64 -d)
           echo "::add-mask::$admin"
           for i in $(seq 1 30); do
-            session=$(curl -fsS -X POST "$url/api/v1/session" -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>/dev/null | jq -r .token || true)
+            session=$(curl -sS -X POST "$url/api/v1/session" -d "{\"username\":\"admin\",\"password\":\"$admin\"}" 2>curl.err | jq -r .token 2>/dev/null || true)
+            [ -n "${session:-}" ] && [ "$session" != null ] || { echo "attempt $_: $(head -c 200 curl.err)"; }
             [ -n "${session:-}" ] && [ "$session" != null ] && break
             sleep 5
           done
-          if [ -z "${session:-}" ] || [ "$session" = null ]; then echo "login to Argo CD failed"; exit 1; fi
+          if [ -z "${session:-}" ] || [ "$session" = null ]; then
+            echo "login to Argo CD failed at $url"
+            hostname -I; docker ps --format '{{.Names}} {{.Ports}}'
+            for t in 127.0.0.1 "$host_ip"; do echo "$t: $(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://$t:30080/api/version" 2>&1 | tail -c 200)"; done
+            kubectl get svc argocd-server -n argocd; kubectl get pods -n argocd
+            exit 1
+          fi
           echo "::add-mask::$session"
           token=$(curl -fsS -X POST "$url/api/v1/account/pr-cost/token" -H "Authorization: Bearer $session" \
             -d '{"expiresIn":"3600"}' | jq -r .token)
